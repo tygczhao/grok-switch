@@ -186,6 +186,12 @@ class GrokSwitchApp(App[None]):
         # 周/月分列展示，并带已用/剩余百分比
         table.add_columns(" ", "别名/邮箱", "周额度", "月额度", "User ID")
         table.focus()
+        # 启动先同步 live auth.json：覆盖「外部 grok login 后仓库仍是废票」
+        sync = self.service.sync_from_active_auth()
+        if sync.created and sync.account:
+            self.set_status(f"已自动导入当前登录: {sync.account.display_name()}")
+        elif sync.updated and sync.account:
+            self.set_status(f"已同步更新凭证: {sync.account.display_name()}（外部 re-login）")
         self.reload_table()
         # 启动时后台刷一次额度
         self.action_refresh()

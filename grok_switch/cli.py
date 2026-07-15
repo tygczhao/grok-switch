@@ -119,11 +119,24 @@ def main(argv: list[str] | None = None) -> int:
 def _run_tui() -> int:
     from .tui import run_tui
 
+    # TUI 内部 on_mount 也会 sync；此处再兜一层无妨
     run_tui()
     return 0
 
 
+def _maybe_report_sync(service: AccountService, *, quiet: bool = False) -> None:
+    """入口同步 live auth；有变更时打印一行提示。"""
+    sync = service.sync_from_active_auth()
+    if quiet or not sync.changed or not sync.account:
+        return
+    if sync.created:
+        print(f"已自动导入当前登录: {sync.account.display_name()}")
+    elif sync.updated:
+        print(f"已同步更新凭证: {sync.account.display_name()}（检测到外部 re-login）")
+
+
 def cmd_list(service: AccountService, *, refresh: bool) -> int:
+    _maybe_report_sync(service)
     accounts = service.list_accounts()
     if not accounts:
         print("（仓库为空）可执行: grok-switch import  或  grok-switch login")
@@ -173,6 +186,7 @@ def cmd_list(service: AccountService, *, refresh: bool) -> int:
 
 
 def cmd_refresh(service: AccountService, target: str | None) -> int:
+    _maybe_report_sync(service)
     if target:
         acc = service.store.find(target)
         if not acc:
@@ -189,6 +203,7 @@ def cmd_refresh(service: AccountService, target: str | None) -> int:
 
 
 def cmd_status(service: AccountService) -> int:
+    _maybe_report_sync(service)
     info = authio.describe_active()
     if not info.get("present"):
         print("当前无活动凭证（~/.grok/auth.json 不存在或为空）")

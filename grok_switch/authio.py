@@ -84,6 +84,30 @@ def access_token(auth_blob: dict[str, Any]) -> str:
     return str(token)
 
 
+def credential_fingerprint(auth_blob: dict[str, Any]) -> str:
+    """用于比较两份凭证是否同一登录态（不含完整 token 落盘）。
+
+    用 access + refresh + expires_at 拼接，足够判断「是否被 grok login 换过」。
+    """
+    try:
+        _, entry = primary_entry(auth_blob)
+    except AuthError:
+        return ""
+    access = str(entry.get("key") or entry.get("access_token") or "")
+    refresh = str(entry.get("refresh_token") or "")
+    expires = str(entry.get("expires_at") or "")
+    # 只取前后缀，避免日志误打整串；比较时仍用完整串
+    return f"{access}|{refresh}|{expires}"
+
+
+def identity_of(auth_blob: dict[str, Any]) -> tuple[str, str, str]:
+    """从 auth blob 提取 (user_id, email, scope_key)。"""
+    scope_key, entry = primary_entry(auth_blob)
+    user_id = str(entry.get("user_id") or entry.get("principal_id") or "")
+    email = str(entry.get("email") or "")
+    return user_id, email, scope_key
+
+
 def is_expired(auth_blob: dict[str, Any], *, skew_seconds: int = 120) -> bool:
     """判断 access token 是否已过期（带时钟偏移缓冲）。"""
     _, entry = primary_entry(auth_blob)

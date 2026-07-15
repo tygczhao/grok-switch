@@ -136,8 +136,9 @@ grok-switch status
 
 1. **导入**：读取活动 `auth.json`，按 `user_id` / `email` 去重后存入仓库  
 2. **登录新号**：先把旧号导入仓库 → 运行 `grok login` → 再导入新号  
-3. **切换**：可选 OIDC refresh → 原子写回 `auth.json`  
-4. **额度**（两路合并）：
+3. **自动同步**：启动 / list / refresh / status 时对比 `~/.grok/auth.json` 与仓库快照；若外部 `grok login` 换了 token，自动更新对应账号（不再继续用废票）  
+4. **切换**：可选 OIDC refresh → 原子写回 `auth.json`  
+5. **额度**（两路合并）：
    - **周**：`GET .../v1/billing?format=credits` → `creditUsagePercent` + `currentPeriod(WEEKLY)`
    - **月**：`GET .../v1/billing` → `monthlyLimit` / `used`，剩余 = 上限 − 已用
    - 展示同时包含**已用百分比**与**剩余百分比**（用量为 0 时显示 `0%`，不会变成 `-`）

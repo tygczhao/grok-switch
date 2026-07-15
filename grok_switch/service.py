@@ -24,6 +24,20 @@ class SwitchResult:
     path: str
 
 
+@dataclass
+class SyncResult:
+    """sync_from_active_auth 的结果。"""
+
+    updated: bool
+    created: bool
+    account: Account | None
+    reason: str
+
+    @property
+    def changed(self) -> bool:
+        return self.updated or self.created
+
+
 class AccountService:
     """多账号管理服务。"""
 
@@ -36,28 +50,92 @@ class AccountService:
         return self.store.list_accounts()
 
     def active_account(self) -> Account | None:
-        """尽量匹配当前 auth.json 对应的托管账号。"""
+        """匹配当前 auth.json 对应的托管账号。
+
+        优先级：
+        1. 与 live auth.json 身份（user_id / email）一致的仓库账号
+        2. state 里记录的 active_id
+        避免「仓库标记 A，但磁盘 auth.json 已是 B」时仍显示 A。
+        """
+        blob = authio.read_active_auth()
+        if blob:
+            matched = self._find_by_auth_blob(blob)
+            if matched:
+                return matched
         active_id = self.store.get_active_id()
         if active_id:
             acc = self.store.get(active_id)
             if acc:
                 return acc
-        # 回退：用当前 auth.json 的 email/user_id 匹配
-        blob = authio.read_active_auth()
-        if not blob:
-            return None
+        return None
+
+    def _find_by_auth_blob(self, blob: dict) -> Account | None:
+        """按 auth blob 中的 user_id / email 查找已托管账号。"""
         try:
-            _, entry = authio.primary_entry(blob)
+            user_id, email, _ = authio.identity_of(blob)
         except authio.AuthError:
             return None
-        email = str(entry.get("email") or "")
-        user_id = str(entry.get("user_id") or entry.get("principal_id") or "")
         for a in self.store.list_accounts():
-            if user_id and a.user_id == user_id:
+            if user_id and a.user_id and a.user_id == user_id:
                 return a
-            if email and a.email.lower() == email.lower():
+            if email and a.email and a.email.lower() == email.lower():
                 return a
         return None
+
+    # ---------- 同步 live auth.json ----------
+
+    def sync_from_active_auth(self) -> SyncResult:
+        """把当前 ~/.grok/auth.json 同步进仓库。
+
+        典型场景：某账号登录态失效后，用户在外部执行 `grok login` 重登，
+        再打开 grok-switch 时，必须自动更新该账号的 token，否则仍用废票。
+
+        行为：
+        - 身份已在仓库：若 access/refresh/expires 任一变化 → 覆盖更新并标为活动
+        - 身份不在仓库：自动导入为新账号（避免重登后列表对不上）
+        - 无 auth.json：no-op
+        """
+        try:
+            blob = authio.read_active_auth()
+        except authio.AuthError as exc:
+            return SyncResult(False, False, None, f"read_error:{exc}")
+        if not blob:
+            return SyncResult(False, False, None, "no_auth_json")
+
+        try:
+            new_fp = authio.credential_fingerprint(blob)
+            user_id, email, _ = authio.identity_of(blob)
+        except authio.AuthError as exc:
+            return SyncResult(False, False, None, f"parse_error:{exc}")
+
+        existing = self._find_by_auth_blob(blob)
+        if existing is not None:
+            try:
+                old_fp = authio.credential_fingerprint(existing.auth_blob)
+            except authio.AuthError:
+                old_fp = ""
+            # 凭证变化：覆盖仓库快照（保留别名，由 upsert 处理）
+            if new_fp and new_fp != old_fp:
+                account = self.store.upsert_from_auth_blob(blob)
+                self.store.set_active_id(account.id)
+                account.last_switched_at = utc_now_iso()
+                self.store.save(account)
+                return SyncResult(True, False, account, "credentials_updated")
+            # 凭证相同：至少对齐 active_id
+            if self.store.get_active_id() != existing.id:
+                self.store.set_active_id(existing.id)
+                return SyncResult(False, False, existing, "active_id_aligned")
+            return SyncResult(False, False, existing, "unchanged")
+
+        # 新身份：自动导入，避免「刚 login 却列表里没有」
+        account = self.store.upsert_from_auth_blob(blob)
+        self.store.set_active_id(account.id)
+        account.last_switched_at = utc_now_iso()
+        self.store.save(account)
+        created = True
+        # upsert 对全新用户一定是创建；reason 区分一下便于 UI
+        _ = (user_id, email)  # 身份信息已写入 account
+        return SyncResult(True, created, account, "imported_new")
 
     # ---------- 导入 / 登录 ----------
 
@@ -173,7 +251,23 @@ class AccountService:
     # ---------- 额度 ----------
 
     def refresh_quota(self, account: Account, *, force_token_refresh: bool = False) -> Account:
-        """刷新单个账号额度并写回 last_quota。"""
+        """刷新单个账号额度并写回 last_quota。
+
+        若该账号身份与当前 auth.json 一致，优先使用磁盘 live 凭证
+        （覆盖「外部 grok login 后仓库仍是旧 token」的情况）。
+        """
+        # 活动账号：先吃一次 live auth.json，避免废票刷额度
+        live = authio.read_active_auth()
+        if live and self._same_identity(account, live):
+            try:
+                live_fp = authio.credential_fingerprint(live)
+                store_fp = authio.credential_fingerprint(account.auth_blob)
+            except authio.AuthError:
+                live_fp, store_fp = "x", "y"
+            if live_fp != store_fp:
+                account = self.store.upsert_from_auth_blob(live)
+                self.store.set_active_id(account.id)
+
         blob = dict(account.auth_blob)
         try:
             blob, refreshed = authio.ensure_fresh(blob, force=force_token_refresh)
@@ -213,7 +307,8 @@ class AccountService:
         *,
         on_progress: Callable[[Account, int, int], None] | None = None,
     ) -> list[Account]:
-        """串行刷新全部账号额度。"""
+        """串行刷新全部账号额度（先同步 live auth.json）。"""
+        self.sync_from_active_auth()
         accounts = self.store.list_accounts()
         total = len(accounts)
         updated: list[Account] = []
@@ -222,6 +317,18 @@ class AccountService:
             if on_progress:
                 on_progress(acc, idx, total)
         return updated
+
+    def _same_identity(self, account: Account, blob: dict) -> bool:
+        """判断账号与 live auth 是否同一用户。"""
+        try:
+            user_id, email, _ = authio.identity_of(blob)
+        except authio.AuthError:
+            return False
+        if user_id and account.user_id and user_id == account.user_id:
+            return True
+        if email and account.email and email.lower() == account.email.lower():
+            return True
+        return False
 
     def remove(self, query: str) -> Account:
         account = self.store.find(query)
