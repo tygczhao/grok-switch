@@ -227,10 +227,11 @@ class QuotaInfo:
 
 @dataclass
 class Account:
-    """已托管的 Grok 账号。
+    """已托管账号。
 
-    auth_blob 保存写入 ~/.grok/auth.json 所需的完整 JSON 对象
-    （形如 {scope_key: entry}），切换时整份写回即可。
+    kind:
+      - oauth: 官方 Grok 登录（auth_blob → ~/.grok/auth.json）
+      - api:   第三方 OpenAI 兼容接口（base_url + api_key → config.toml 覆盖）
     """
 
     id: str
@@ -240,16 +241,41 @@ class Account:
     team_id: str = ""
     scope_key: str = ""
     auth_blob: dict[str, Any] = field(default_factory=dict)
+    # oauth | api
+    kind: str = "oauth"
+    base_url: str = ""
+    api_key: str = ""
+    # 上游 model id（如 grok-4.5 / gpt-4o）；空则用 config 当前 default
+    default_model: str = ""
+    api_backend: str = "chat_completions"
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     last_switched_at: str | None = None
     last_quota: QuotaInfo = field(default_factory=QuotaInfo)
 
+    def is_api(self) -> bool:
+        return (self.kind or "oauth").lower() == "api"
+
+    def is_oauth(self) -> bool:
+        return not self.is_api()
+
     def display_name(self) -> str:
-        """列表展示名：优先别名，否则邮箱。"""
-        if self.alias:
+        """列表展示名：优先别名，否则邮箱/host。"""
+        if self.alias and self.email:
             return f"{self.alias} <{self.email}>"
-        return self.email or self.id
+        if self.alias:
+            return self.alias
+        if self.email:
+            return self.email
+        if self.is_api() and self.base_url:
+            return f"api:{self.base_url}"
+        return self.id
+
+    def api_key_hint(self) -> str:
+        key = self.api_key or ""
+        if len(key) <= 8:
+            return "***" if key else "-"
+        return f"{key[:4]}…{key[-4:]}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -260,6 +286,11 @@ class Account:
             "team_id": self.team_id,
             "scope_key": self.scope_key,
             "auth_blob": self.auth_blob,
+            "kind": self.kind or "oauth",
+            "base_url": self.base_url,
+            "api_key": self.api_key,
+            "default_model": self.default_model,
+            "api_backend": self.api_backend,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "last_switched_at": self.last_switched_at,
@@ -268,6 +299,9 @@ class Account:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Account":
+        kind = str(data.get("kind") or "oauth").lower()
+        if kind not in ("oauth", "api"):
+            kind = "oauth"
         return cls(
             id=str(data["id"]),
             email=str(data.get("email") or ""),
@@ -276,6 +310,11 @@ class Account:
             team_id=str(data.get("team_id") or ""),
             scope_key=str(data.get("scope_key") or ""),
             auth_blob=dict(data.get("auth_blob") or {}),
+            kind=kind,
+            base_url=str(data.get("base_url") or ""),
+            api_key=str(data.get("api_key") or ""),
+            default_model=str(data.get("default_model") or ""),
+            api_backend=str(data.get("api_backend") or "chat_completions"),
             created_at=str(data.get("created_at") or utc_now_iso()),
             updated_at=str(data.get("updated_at") or utc_now_iso()),
             last_switched_at=data.get("last_switched_at"),

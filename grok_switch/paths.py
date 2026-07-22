@@ -48,6 +48,19 @@ def state_path() -> Path:
     return switch_home() / "state.json"
 
 
+def config_toml_path() -> Path:
+    """Grok CLI 主配置文件。"""
+    return grok_home() / "config.toml"
+
+
+def config_overlay_state_path() -> Path:
+    """第三方 API 覆盖 config.toml 时的回滚状态。"""
+    return switch_home() / "config_overlay_state.json"
+
+
+# 注入到 config.toml 的代理模型 id（避免与用户已有 model 段冲突时仍可定位）
+GROK_SWITCH_PROXY_MODEL_ID = "grok-switch-proxy"
+
 # 默认 CLI 聊天代理与 OIDC 参数（与官方 Grok Build 一致）
 # 月额度：默认 GET 此 URL
 # 周额度：追加 ?format=credits（见 billing.py）

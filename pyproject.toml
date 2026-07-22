@@ -1,6 +1,6 @@
 [project]
 name = "grok-switch"
-version = "0.1.0"
+version = "0.2.0"
 description = "Grok Build CLI 多账号切换与额度查看 TUI 工具"
 readme = "README.md"
 requires-python = ">=3.10"

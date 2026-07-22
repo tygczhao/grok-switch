@@ -6,6 +6,7 @@ Grok Build CLI 多账号切换与额度查看工具，带 TUI。
 
 - **多账号托管**：把多个 Grok 登录凭证保存在 `~/.grok-switch/`，避免 `grok login` 覆盖丢失
 - **一键切换**：把选中账号写回 `~/.grok/auth.json`（Grok 支持 hot reload）
+- **第三方 API**：配置 `base_url` + `api_key`（OpenAI 兼容），切换时写入 `~/.grok/config.toml`
 - **额度查看**：周额度（`/v1/billing?format=credits`）+ 月额度（`/v1/billing`），含已用/剩余百分比
 - **TUI + CLI**：交互界面与脚本友好的子命令
 
@@ -81,14 +82,35 @@ grok-switch login --alias work
 # SSH / 无浏览器：
 grok-switch login --device --alias work
 
-# 3) 打开 TUI
+# 3) 添加第三方 API（OpenAI 兼容）
+grok-switch add-api \
+  --alias openrouter \
+  --base-url https://openrouter.ai/api/v1 \
+  --api-key sk-or-... \
+  --model grok-4.5 \
+  --activate
+
+# 4) 打开 TUI
 grok-switch
 
 # 或命令行切换
 grok-switch list --refresh
-grok-switch use work
+grok-switch use work          # 切回 OAuth
+grok-switch use openrouter    # 切到第三方 API
 grok-switch status
 ```
+
+### 第三方 API 说明
+
+| 项 | 行为 |
+|----|------|
+| 添加 | `add-api` 或 TUI 按 `p` |
+| 切换 | 写入 `~/.grok/config.toml`：`[endpoints].models_base_url` + `[model.grok-switch-proxy]` |
+| 切回 OAuth | 撤销上述覆盖，恢复 `auth.json` |
+| 备份 | 首次修改 config 前备份到 `~/.grok-switch/config.toml.backup` |
+| 额度 | 无官方周/月额度；`refresh` 会探测 `{base_url}/models` 连通性 |
+
+`base_url` 需指向 **OpenAI 兼容** 根路径（通常以 `/v1` 结尾）。
 
 ## TUI 快捷键
 
@@ -100,6 +122,7 @@ grok-switch status
 | `i` | 导入当前 `~/.grok/auth.json` |
 | `l` | OAuth 登录新账号 |
 | `d` | 设备码登录新账号 |
+| `p` | 添加第三方 API |
 | `n` | 设置别名 |
 | `x` | 删除本地快照 |
 | `q` | 退出 |
@@ -112,6 +135,7 @@ grok-switch tui
 grok-switch list [--refresh]
 grok-switch import [--alias NAME]
 grok-switch login [--device] [--alias NAME]
+grok-switch add-api --base-url URL --api-key KEY [--alias NAME] [--model ID] [--activate]
 grok-switch use <id|email|alias>
 grok-switch refresh [target]
 grok-switch rename <target> <alias>

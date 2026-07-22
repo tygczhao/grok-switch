@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from . import authio, billing
+from . import authio, billing, config_overlay
 from .models import Account, QuotaInfo, utc_now_iso
 from .paths import auth_json_path
 from .store import AccountStore
@@ -50,13 +50,26 @@ class AccountService:
         return self.store.list_accounts()
 
     def active_account(self) -> Account | None:
-        """匹配当前 auth.json 对应的托管账号。
+        """匹配当前活动账号。
 
         优先级：
-        1. 与 live auth.json 身份（user_id / email）一致的仓库账号
-        2. state 里记录的 active_id
-        避免「仓库标记 A，但磁盘 auth.json 已是 B」时仍显示 A。
+        1. 第三方 API 覆盖激活 → 对应 API 账号
+        2. live auth.json 身份匹配的 OAuth 账号
+        3. state 里的 active_id
         """
+        ov = config_overlay.overlay_status()
+        if ov.get("active"):
+            active_id = self.store.get_active_id()
+            if active_id:
+                acc = self.store.get(active_id)
+                if acc and acc.is_api():
+                    return acc
+            base = str(ov.get("base_url") or "")
+            if base:
+                hit = self.store.find_api_by_endpoint(base_url=base)
+                if hit:
+                    return hit
+
         blob = authio.read_active_auth()
         if blob:
             matched = self._find_by_auth_blob(blob)
@@ -94,7 +107,11 @@ class AccountService:
         - 身份已在仓库：若 access/refresh/expires 任一变化 → 覆盖更新并标为活动
         - 身份不在仓库：自动导入为新账号（避免重登后列表对不上）
         - 无 auth.json：no-op
+        - 当前是第三方 API 活动态：跳过 OAuth 同步，避免抢 active_id
         """
+        if config_overlay.overlay_status().get("active"):
+            return SyncResult(False, False, self.active_account(), "api_overlay_active")
+
         try:
             blob = authio.read_active_auth()
         except authio.AuthError as exc:
@@ -145,6 +162,11 @@ class AccountService:
         if not blob:
             raise RuntimeError(f"未找到活动凭证: {auth_json_path()}")
         account = self.store.upsert_from_auth_blob(blob, alias=alias)
+        # 导入 OAuth 时清掉第三方覆盖，保证 session 不被 models_base_url 干扰
+        try:
+            config_overlay.clear_api_overlay()
+        except config_overlay.ConfigOverlayError:
+            pass
         # 导入即视为当前活动
         self.store.set_active_id(account.id)
         account.last_switched_at = utc_now_iso()
@@ -206,6 +228,11 @@ class AccountService:
             raise RuntimeError("登录后仍未检测到 auth.json")
 
         account = self.store.upsert_from_auth_blob(new_blob, alias=alias)
+        # 切回 OAuth 前清掉第三方 API 覆盖，避免 models_base_url 抢鉴权
+        try:
+            config_overlay.clear_api_overlay()
+        except config_overlay.ConfigOverlayError:
+            pass
         self.store.set_active_id(account.id)
         account.last_switched_at = utc_now_iso()
         self.store.save(account)
@@ -218,6 +245,67 @@ class AccountService:
             pass
         return account
 
+    # ---------- 第三方 API ----------
+
+    def add_api_account(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        alias: str = "",
+        model: str = "",
+        api_backend: str = "chat_completions",
+        activate: bool = False,
+    ) -> Account:
+        """添加或更新第三方 API 配置账号。
+
+        同一 base_url + api_key 视为同一账号（更新别名/model）。
+        """
+        base_url = (base_url or "").strip().rstrip("/")
+        api_key = (api_key or "").strip()
+        if not base_url:
+            raise RuntimeError("base_url 不能为空")
+        if not api_key:
+            raise RuntimeError("api_key 不能为空")
+        if not base_url.startswith("http://") and not base_url.startswith("https://"):
+            raise RuntimeError("base_url 需以 http:// 或 https:// 开头")
+
+        existing = self.store.find_api_by_endpoint(base_url=base_url, api_key=api_key)
+        if existing is None:
+            # 同 base_url 不同 key 也允许并存；若只给了 base_url 命中唯一则更新
+            by_url = self.store.find_api_by_endpoint(base_url=base_url)
+            if by_url is not None and alias and by_url.alias == alias:
+                existing = by_url
+
+        if existing is not None:
+            account = existing
+            account.kind = "api"
+            account.base_url = base_url
+            account.api_key = api_key
+            account.default_model = (model or account.default_model or "").strip()
+            account.api_backend = (api_backend or account.api_backend or "chat_completions").strip()
+            if alias:
+                account.alias = alias.strip()
+            # 展示用 email 字段放 host，便于列表识别
+            account.email = account.email or _host_of(base_url)
+        else:
+            import uuid
+
+            account = Account(
+                id=str(uuid.uuid4()),
+                email=_host_of(base_url),
+                alias=(alias or "").strip(),
+                kind="api",
+                base_url=base_url,
+                api_key=api_key,
+                default_model=(model or "").strip(),
+                api_backend=(api_backend or "chat_completions").strip(),
+            )
+        account = self.store.save(account)
+        if activate:
+            self.switch_account(account)
+        return account
+
     # ---------- 切换 ----------
 
     def switch_to(self, query: str) -> SwitchResult:
@@ -227,11 +315,27 @@ class AccountService:
         return self.switch_account(account)
 
     def switch_account(self, account: Account) -> SwitchResult:
-        """把指定账号写入活动 auth.json。
+        """切换到指定账号。
 
-        切换前若 token 将过期会先刷新，并把新 token 写回仓库，
-        避免 refresh_token 轮换后仓库里是废票。
+        - oauth：清掉第三方 API 覆盖，写回 auth.json
+        - api：注入 config.toml（base_url + api_key），不改动 auth.json 内容
+          （Grok 在 models_base_url + model.api_key 下走 API Key 鉴权）
         """
+        if account.is_api():
+            return self._switch_to_api(account)
+        return self._switch_to_oauth(account)
+
+    def _switch_to_oauth(self, account: Account) -> SwitchResult:
+        """切换到 OAuth 账号。"""
+        # 先撤销 API 覆盖，否则 models_base_url 会继续劫持请求
+        try:
+            config_overlay.clear_api_overlay()
+        except config_overlay.ConfigOverlayError as exc:
+            raise RuntimeError(f"撤销第三方 API 配置失败: {exc}") from exc
+
+        if not account.auth_blob:
+            raise RuntimeError(f"账号 {account.display_name()} 没有 OAuth 凭证，请先 import/login")
+
         blob = dict(account.auth_blob)
         try:
             blob, refreshed = authio.ensure_fresh(blob)
@@ -248,14 +352,37 @@ class AccountService:
         self.store.set_active_id(account.id)
         return SwitchResult(account=account, path=str(path))
 
+    def _switch_to_api(self, account: Account) -> SwitchResult:
+        """切换到第三方 API 账号。"""
+        if not account.base_url or not account.api_key:
+            raise RuntimeError("第三方账号缺少 base_url 或 api_key")
+        try:
+            path = config_overlay.apply_api_profile(
+                base_url=account.base_url,
+                api_key=account.api_key,
+                model=account.default_model,
+                api_backend=account.api_backend or "chat_completions",
+                profile_name=account.display_name(),
+            )
+        except config_overlay.ConfigOverlayError as exc:
+            raise RuntimeError(f"写入第三方 API 配置失败: {exc}") from exc
+
+        account.last_switched_at = utc_now_iso()
+        self.store.save(account)
+        self.store.set_active_id(account.id)
+        return SwitchResult(account=account, path=str(path))
+
     # ---------- 额度 ----------
 
     def refresh_quota(self, account: Account, *, force_token_refresh: bool = False) -> Account:
         """刷新单个账号额度并写回 last_quota。
 
-        若该账号身份与当前 auth.json 一致，优先使用磁盘 live 凭证
-        （覆盖「外部 grok login 后仓库仍是旧 token」的情况）。
+        第三方 API 账号无官方周/月额度接口，做连通性探测即可。
+        OAuth：若身份与当前 auth.json 一致，优先使用磁盘 live 凭证。
         """
+        if account.is_api():
+            return self._refresh_api_quota(account)
+
         # 活动账号：先吃一次 live auth.json，避免废票刷额度
         live = authio.read_active_auth()
         if live and self._same_identity(account, live):
@@ -320,6 +447,8 @@ class AccountService:
 
     def _same_identity(self, account: Account, blob: dict) -> bool:
         """判断账号与 live auth 是否同一用户。"""
+        if account.is_api():
+            return False
         try:
             user_id, email, _ = authio.identity_of(blob)
         except authio.AuthError:
@@ -330,10 +459,44 @@ class AccountService:
             return True
         return False
 
+    def _refresh_api_quota(self, account: Account) -> Account:
+        """第三方 API：探测 /models 是否可达，不展示官方额度。"""
+        from .models import PeriodQuota
+
+        ok, detail = _probe_openai_compatible(account.base_url, account.api_key)
+        if ok:
+            # 用 weekly 槽位展示状态，避免表格空白
+            account.last_quota = QuotaInfo(
+                weekly=PeriodQuota(
+                    period_type="weekly",
+                    used_percent=0.0,
+                    remaining_percent=100.0,
+                ),
+                monthly=PeriodQuota(period_type="monthly"),
+                fetched_at=utc_now_iso(),
+                error=None,
+            )
+            # 在 product_usage 里塞探测信息，status 可读
+            account.last_quota.product_usage = [
+                {"product": "api_probe", "usage_percent": 0.0, "detail": detail}
+            ]
+        else:
+            account.last_quota = QuotaInfo(
+                error=f"API: {detail}",
+                fetched_at=utc_now_iso(),
+            )
+        return self.store.save(account)
+
     def remove(self, query: str) -> Account:
         account = self.store.find(query)
         if not account:
             raise RuntimeError(f"未找到账号: {query}")
+        # 若删的是当前活动 API 账号，顺带撤销覆盖
+        if self.store.get_active_id() == account.id and account.is_api():
+            try:
+                config_overlay.clear_api_overlay()
+            except config_overlay.ConfigOverlayError:
+                pass
         self.store.delete(account.id)
         return account
 
@@ -343,3 +506,47 @@ class AccountService:
             raise RuntimeError(f"未找到账号: {query}")
         account.alias = alias.strip()
         return self.store.save(account)
+
+
+def _host_of(base_url: str) -> str:
+    """从 URL 提取 host 作为展示标签。"""
+    from urllib.parse import urlparse
+
+    try:
+        host = urlparse(base_url).netloc or base_url
+        return host
+    except Exception:
+        return base_url
+
+
+def _probe_openai_compatible(base_url: str, api_key: str) -> tuple[bool, str]:
+    """探测 OpenAI 兼容端点是否可用（GET {base}/models）。"""
+    import json
+    import urllib.error
+    import urllib.request
+
+    base = (base_url or "").rstrip("/")
+    url = f"{base}/models"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": "grok-switch/0.1",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(body)
+                n = len(data.get("data") or []) if isinstance(data, dict) else 0
+                return True, f"ok models={n}"
+            except json.JSONDecodeError:
+                return True, f"ok http={resp.status}"
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:120]
+        return False, f"HTTP {exc.code}: {detail}"
+    except Exception as exc:
+        return False, str(exc)

@@ -82,7 +82,7 @@ class AccountStore:
             return None
 
     def find(self, query: str) -> Account | None:
-        """按 id / 邮箱 / 别名 查找（大小写不敏感）。"""
+        """按 id / 邮箱 / 别名 / base_url 查找（大小写不敏感）。"""
         q = query.strip().lower()
         if not q:
             return None
@@ -93,10 +93,26 @@ class AccountStore:
         for a in accounts:
             if a.email.lower() == q or (a.alias and a.alias.lower() == q):
                 return a
+        for a in accounts:
+            if a.base_url and a.base_url.rstrip("/").lower() == q.rstrip("/"):
+                return a
         # 前缀匹配邮箱
         matches = [a for a in accounts if a.email.lower().startswith(q)]
         if len(matches) == 1:
             return matches[0]
+        return None
+
+    def find_api_by_endpoint(self, *, base_url: str, api_key: str = "") -> Account | None:
+        """按 base_url（及可选 api_key）查找第三方账号。"""
+        bu = base_url.rstrip("/").lower()
+        for a in self.list_accounts():
+            if not a.is_api():
+                continue
+            if a.base_url.rstrip("/").lower() != bu:
+                continue
+            if api_key and a.api_key != api_key:
+                continue
+            return a
         return None
 
     def save(self, account: Account) -> Account:
@@ -135,6 +151,7 @@ class AccountStore:
 
         if existing:
             account = existing
+            account.kind = "oauth"
             account.auth_blob = auth_blob
             account.scope_key = scope_key
             account.email = email or account.email
@@ -151,11 +168,15 @@ class AccountStore:
                 team_id=team_id,
                 scope_key=scope_key,
                 auth_blob=auth_blob,
+                kind="oauth",
             )
         return self.save(account)
 
     def _find_by_identity(self, *, user_id: str, email: str) -> Account | None:
+        # 仅匹配 OAuth 账号，避免 API 账号的 email=host 误碰撞
         for a in self.list_accounts():
+            if a.is_api():
+                continue
             if user_id and a.user_id and a.user_id == user_id:
                 return a
             if email and a.email and a.email.lower() == email.lower():

@@ -7,6 +7,7 @@
   i            导入当前 auth.json
   l            登录新账号（OAuth）
   d            设备码登录新账号
+  p            添加第三方 API（base_url + api_key）
   n            给选中账号设别名
   x            删除选中账号
   q            退出
@@ -95,6 +96,64 @@ class ConfirmModal(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ApiModal(ModalScreen[dict | None]):
+    """添加第三方 API 配置。"""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "取消", show=True),
+    ]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="api-dialog"):
+            yield Label("添加第三方 API（OpenAI 兼容：base_url + api_key）")
+            yield Input(placeholder="别名，如 openrouter / local", id="api-alias")
+            yield Input(placeholder="base_url，如 https://api.example.com/v1", id="api-base")
+            yield Input(placeholder="api_key", password=True, id="api-key")
+            yield Input(placeholder="model id（可选，如 grok-4.5）", id="api-model")
+            with Horizontal(id="api-actions"):
+                yield Button("添加并切换", variant="primary", id="api-ok-activate")
+                yield Button("仅添加", id="api-ok")
+                yield Button("取消", id="api-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#api-base", Input).focus()
+
+    def _collect(self) -> dict | None:
+        base = self.query_one("#api-base", Input).value.strip()
+        key = self.query_one("#api-key", Input).value.strip()
+        if not base or not key:
+            return None
+        return {
+            "alias": self.query_one("#api-alias", Input).value.strip(),
+            "base_url": base,
+            "api_key": key,
+            "model": self.query_one("#api-model", Input).value.strip(),
+            "activate": False,
+        }
+
+    @on(Button.Pressed, "#api-ok")
+    def ok(self) -> None:
+        data = self._collect()
+        if data is None:
+            return
+        self.dismiss(data)
+
+    @on(Button.Pressed, "#api-ok-activate")
+    def ok_activate(self) -> None:
+        data = self._collect()
+        if data is None:
+            return
+        data["activate"] = True
+        self.dismiss(data)
+
+    @on(Button.Pressed, "#api-cancel")
+    def cancel_btn(self) -> None:
+        self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class GrokSwitchApp(App[None]):
     """主 TUI 应用。"""
 
@@ -130,8 +189,8 @@ class GrokSwitchApp(App[None]):
         border: solid $primary;
     }
 
-    #alias-dialog, #confirm-dialog {
-        width: 60;
+    #alias-dialog, #confirm-dialog, #api-dialog {
+        width: 72;
         height: auto;
         border: thick $primary;
         background: $surface;
@@ -139,14 +198,18 @@ class GrokSwitchApp(App[None]):
         margin: 2 4;
     }
 
-    #alias-actions, #confirm-actions {
+    #alias-actions, #confirm-actions, #api-actions {
         height: auto;
         align: right middle;
         padding-top: 1;
     }
 
-    #alias-actions Button, #confirm-actions Button {
+    #alias-actions Button, #confirm-actions Button, #api-actions Button {
         margin-left: 1;
+    }
+
+    #api-dialog Input {
+        margin-bottom: 1;
     }
     """
 
@@ -156,6 +219,7 @@ class GrokSwitchApp(App[None]):
         Binding("i", "import_current", "导入当前"),
         Binding("l", "login_oauth", "OAuth登录"),
         Binding("d", "login_device", "设备码登录"),
+        Binding("p", "add_api", "第三方API"),
         Binding("n", "rename", "别名"),
         Binding("x", "delete", "删除"),
         # Enter 由 DataTable.RowSelected 处理，避免与表格默认行为重复触发
@@ -175,8 +239,8 @@ class GrokSwitchApp(App[None]):
         yield Static("", id="status")
         yield DataTable(id="accounts", zebra_stripes=True, cursor_type="row")
         yield Static(
-            "Enter 切换  ·  r 刷新额度  ·  i 导入当前  ·  l OAuth登录  ·  "
-            "d 设备码登录  ·  n 别名  ·  x 删除  ·  q 退出",
+            "Enter 切换  ·  r 刷新  ·  i 导入  ·  l/d 登录  ·  p 第三方API  ·  "
+            "n 别名  ·  x 删除  ·  q 退出",
             id="hint",
         )
         yield Footer()
@@ -184,7 +248,7 @@ class GrokSwitchApp(App[None]):
     def on_mount(self) -> None:
         table = self.query_one("#accounts", DataTable)
         # 周/月分列展示，并带已用/剩余百分比
-        table.add_columns(" ", "别名/邮箱", "周额度", "月额度", "User ID")
+        table.add_columns(" ", "类型", "别名/邮箱", "周额度", "月额度", "备注")
         table.focus()
         # 启动先同步 live auth.json：覆盖「外部 grok login 后仓库仍是废票」
         sync = self.service.sync_from_active_auth()
@@ -209,20 +273,30 @@ class GrokSwitchApp(App[None]):
         for acc in self._accounts:
             mark = "★" if acc.id == active_id else " "
             name = acc.display_name()
+            typ = "api" if acc.is_api() else "oauth"
             q = acc.last_quota
-            # 判断「无数据」时必须用 is not None / has_quota_data，
-            # 避免 used=0、used_percent=0 被当成假值而显示「-」
-            if q.error and not q.weekly.has_quota_data() and not q.monthly.has_quota_data():
-                week = f"! {q.error[:24]}"
+            if acc.is_api():
+                if q.error:
+                    week = f"! {' '.join(q.error.split())[:20]}"
+                elif q.fetched_at:
+                    week = "连通 ✓"
+                else:
+                    week = "API"
+                month = (acc.base_url or "")[:28]
+                note = acc.default_model or acc.api_key_hint()
+            elif q.error and not q.weekly.has_quota_data() and not q.monthly.has_quota_data():
+                week = f"! {' '.join(q.error.split())[:24]}"
                 month = "-"
+                note = (acc.user_id or "")[:8]
             elif not q.fetched_at and not q.weekly.has_quota_data() and not q.monthly.has_quota_data():
                 week = "未拉取"
                 month = "未拉取"
+                note = (acc.user_id or "")[:8]
             else:
                 week = q.format_compact_weekly()
                 month = q.format_compact_monthly()
-            uid = (acc.user_id or "")[:8]
-            table.add_row(mark, name, week, month, uid, key=acc.id)
+                note = (acc.user_id or "")[:8]
+            table.add_row(mark, typ, name, week, month, note, key=acc.id)
 
         if self._accounts:
             row = min(max(cursor_row, 0), len(self._accounts) - 1)
@@ -233,10 +307,17 @@ class GrokSwitchApp(App[None]):
     def _update_active_banner(self, active: Account | None) -> None:
         banner = self.query_one("#active-banner", Static)
         if not active:
-            banner.update("活动账号: （无 / 未导入）  —  按 i 导入当前 auth.json，或 l 登录")
+            banner.update("活动账号: （无 / 未导入）  —  按 i 导入 / l 登录 / p 第三方 API")
+            return
+        if active.is_api():
+            banner.update(
+                f"活动账号: [API] {active.display_name()}\n"
+                f"base_url: {active.base_url}  key: {active.api_key_hint()}  "
+                f"model: {active.default_model or '(default)'}"
+            )
             return
         q = active.last_quota.format_summary()
-        banner.update(f"活动账号: {active.display_name()}\n{q}")
+        banner.update(f"活动账号: [OAuth] {active.display_name()}\n{q}")
 
     def _selected(self) -> Account | None:
         table = self.query_one("#accounts", DataTable)
@@ -285,6 +366,31 @@ class GrokSwitchApp(App[None]):
             self._refresh_one(acc.id)
         except Exception as exc:
             self.set_status(f"导入失败: {exc}")
+
+    def action_add_api(self) -> None:
+        if self._busy:
+            return
+
+        def handle(data: dict | None) -> None:
+            if not data:
+                return
+            try:
+                acc = self.service.add_api_account(
+                    base_url=str(data.get("base_url") or ""),
+                    api_key=str(data.get("api_key") or ""),
+                    alias=str(data.get("alias") or ""),
+                    model=str(data.get("model") or ""),
+                    activate=bool(data.get("activate")),
+                )
+                msg = f"已添加 API: {acc.display_name()}"
+                if data.get("activate"):
+                    msg += "（已切换为活动）"
+                self.set_status(msg)
+                self.reload_table()
+            except Exception as exc:
+                self.set_status(f"添加 API 失败: {exc}")
+
+        self.push_screen(ApiModal(), handle)
 
     def action_login_oauth(self) -> None:
         self._run_login(device=False)

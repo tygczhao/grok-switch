@@ -5,6 +5,7 @@
   grok-switch list            # 列出账号与缓存额度
   grok-switch import [--alias NAME]
   grok-switch login [--device] [--alias NAME]
+  grok-switch add-api --base-url URL --api-key KEY [--alias NAME] [--model ID]
   grok-switch use <id|email|alias>
   grok-switch refresh [id]
   grok-switch rename <id> <alias>
@@ -45,6 +46,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="使用设备码登录（适合 SSH/无浏览器环境）",
     )
     p_login.add_argument("--alias", default=None, help="账号别名")
+
+    p_api = sub.add_parser("add-api", help="添加第三方 API（base_url + api_key）")
+    p_api.add_argument("--base-url", required=True, help="OpenAI 兼容接口根路径，如 https://api.example.com/v1")
+    p_api.add_argument("--api-key", required=True, help="API Key")
+    p_api.add_argument("--alias", default="", help="别名")
+    p_api.add_argument("--model", default="", help="上游 model id（可选）")
+    p_api.add_argument(
+        "--backend",
+        default="chat_completions",
+        choices=["chat_completions", "responses", "messages"],
+        help="API 协议（默认 chat_completions）",
+    )
+    p_api.add_argument("--activate", action="store_true", help="添加后立即切换为活动")
 
     p_use = sub.add_parser("use", help="切换活动账号")
     p_use.add_argument("target", help="账号 id / 邮箱 / 别名")
@@ -88,9 +102,28 @@ def main(argv: list[str] | None = None) -> int:
             acc = service.login_and_import(device=bool(args.device), alias=args.alias)
             print(f"登录并导入成功: {acc.display_name()}  (id={acc.id})")
             return 0
+        if cmd == "add-api":
+            acc = service.add_api_account(
+                base_url=args.base_url,
+                api_key=args.api_key,
+                alias=args.alias or "",
+                model=args.model or "",
+                api_backend=args.backend,
+                activate=bool(args.activate),
+            )
+            print(f"已添加第三方 API: {acc.display_name()}  (id={acc.id})")
+            print(f"  base_url : {acc.base_url}")
+            print(f"  api_key  : {acc.api_key_hint()}")
+            print(f"  model    : {acc.default_model or '(default)'}")
+            if args.activate:
+                print("  已切换为活动配置（已写入 ~/.grok/config.toml）")
+            else:
+                print(f"  切换: grok-switch use {acc.alias or acc.id}")
+            return 0
         if cmd == "use":
             result = service.switch_to(args.target)
-            print(f"已切换到: {result.account.display_name()}")
+            kind = "API" if result.account.is_api() else "OAuth"
+            print(f"已切换到 [{kind}]: {result.account.display_name()}")
             print(f"写入: {result.path}")
             return 0
         if cmd == "refresh":
@@ -149,16 +182,24 @@ def cmd_list(service: AccountService, *, refresh: bool) -> int:
     active = service.active_account()
     active_id = active.id if active else None
 
-    # 周/月分列 + 百分比
-    headers = ("*", "ALIAS/EMAIL", "WEEKLY", "MONTHLY", "ID")
-    rows: list[tuple[str, str, str, str, str]] = []
+    # 周/月分列 + 百分比；第三方 API 单独标注
+    headers = ("*", "TYPE", "ALIAS/EMAIL", "WEEKLY", "MONTHLY", "ID")
+    rows: list[tuple[str, str, str, str, str, str]] = []
     for a in accounts:
         mark = "*" if a.id == active_id else " "
         name = a.display_name()
+        typ = "api" if a.is_api() else "oauth"
         q = a.last_quota
-        # 0 / 0% 是合法用量，勿用 truthiness 判断「是否有数据」
-        if q.error and not q.weekly.has_quota_data() and not q.monthly.has_quota_data():
-            week = f"ERR:{q.error[:20]}"
+        if a.is_api():
+            if q.error:
+                week = f"ERR:{_one_line(q.error, 28)}"
+            elif q.fetched_at:
+                week = "probe ok"
+            else:
+                week = "api (no quota)"
+            month = a.base_url[:32] if a.base_url else "-"
+        elif q.error and not q.weekly.has_quota_data() and not q.monthly.has_quota_data():
+            week = f"ERR:{_one_line(q.error, 20)}"
             month = "-"
         elif not q.fetched_at and not q.weekly.has_quota_data() and not q.monthly.has_quota_data():
             week = "n/a"
@@ -166,7 +207,7 @@ def cmd_list(service: AccountService, *, refresh: bool) -> int:
         else:
             week = _fmt_period_cli(q.weekly, kind="week")
             month = _fmt_period_cli(q.monthly, kind="month")
-        rows.append((mark, name, week, month, a.id[:8]))
+        rows.append((mark, typ, name, week, month, a.id[:8]))
 
     widths = [len(h) for h in headers]
     for row in rows:
@@ -181,7 +222,8 @@ def cmd_list(service: AccountService, *, refresh: bool) -> int:
     for row in rows:
         print(fmt(row))
     print(f"\n共 {len(rows)} 个账号；* 表示当前活动")
-    print("WEEKLY = 周额度已用%/剩余% ；MONTHLY = 月额度 已用/上限 (已用%)")
+    print("oauth: WEEKLY=周额度  MONTHLY=月额度")
+    print("api  : WEEKLY=连通性   MONTHLY=base_url")
     return 0
 
 
@@ -204,26 +246,56 @@ def cmd_refresh(service: AccountService, target: str | None) -> int:
 
 def cmd_status(service: AccountService) -> int:
     _maybe_report_sync(service)
+    from . import config_overlay
+
+    managed = service.active_account()
+    ov = config_overlay.overlay_status()
     info = authio.describe_active()
+
+    if managed and managed.is_api():
+        print("kind     : api")
+        print(f"managed  : {managed.display_name()} (id={managed.id})")
+        print(f"base_url : {managed.base_url}")
+        print(f"api_key  : {managed.api_key_hint()}")
+        print(f"model    : {managed.default_model or '(config default)'}")
+        print(f"backend  : {managed.api_backend}")
+        print(f"quota    : {managed.last_quota.format_summary()}")
+        print(f"api_overlay: active={ov.get('active')} base_url={ov.get('base_url') or '-'}")
+        if info.get("present"):
+            print(f"oauth_auth.json: present email={info.get('email')} (API 模式下 per-model key 优先)")
+        return 0
+
     if not info.get("present"):
-        print("当前无活动凭证（~/.grok/auth.json 不存在或为空）")
-        return 1
+        print("当前无 OAuth 活动凭证（~/.grok/auth.json 不存在或为空）")
+        if managed:
+            print(f"managed  : {managed.display_name()} kind={managed.kind}")
+        print(f"api_overlay: active={ov.get('active')} base_url={ov.get('base_url') or '-'}")
+        return 1 if not managed else 0
     if info.get("error"):
         print(f"凭证异常: {info['error']}")
         return 1
+    print("kind     : oauth")
     print(f"path     : {info.get('path')}")
     print(f"email    : {info.get('email')}")
     print(f"user_id  : {info.get('user_id')}")
     print(f"team_id  : {info.get('team_id')}")
     print(f"expires  : {info.get('expires_at')}")
     print(f"auth_mode: {info.get('auth_mode')}")
-    managed = service.active_account()
     if managed:
         print(f"managed  : {managed.display_name()} (id={managed.id})")
         print(f"quota    : {managed.last_quota.format_summary()}")
     else:
         print("managed  : （当前凭证尚未导入仓库，可运行 grok-switch import）")
+    print(f"api_overlay: active={ov.get('active')} base_url={ov.get('base_url') or '-'}")
     return 0
+
+
+def _one_line(text: str, max_len: int = 40) -> str:
+    """表格单元格：压成单行并截断。"""
+    s = " ".join(str(text).split())
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1] + "…"
 
 
 def _n(value: float | None) -> str:
